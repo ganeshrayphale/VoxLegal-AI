@@ -1,0 +1,23 @@
+VoxLegal AI Fine-Tuned Model - Preliminary Metrics
+==================================================
+
+Evaluation metrics (reported by the fine-tuning notebook):
+
+ROUGE-1: 61.64%
+ROUGE-2: 37.32%
+ROUGE-L: 52.59%
+BLEU:    25.00%
+
+Evaluation context:
+- Test set: 3 Indian legal clause/case examples.
+- Training set: 5 examples.
+- Training steps: 30.
+- Model: LoRA adapter based on unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit.
+- Metric values are text-overlap scores, not measures of legal correctness,
+  factuality, or real-world legal performance.
+
+These are preliminary results from a very small benchmark and should not be
+presented as evidence of broad model accuracy. Evaluate on a larger,
+representative, held-out test set before making performance claims.
+
+Source: research/voxlegal_finetune_indian_legal_llm.ipynb

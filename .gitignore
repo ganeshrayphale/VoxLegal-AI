@@ -25,3 +25,41 @@ research/
 # OS
 .DS_Store
 Thumbs.db
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+build/
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# AI Models
+*.safetensors
+*.gguf
+*.pth
+*.pt
+voxlegal_indian_legal_llm/
+
+# Generated files
+uploads/
+generated_audio/
+*.log
+
+# System
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+

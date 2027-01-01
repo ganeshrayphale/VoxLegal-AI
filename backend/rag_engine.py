@@ -1,5 +1,6 @@
 import os
 import re
+import logging
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
 from google import genai
@@ -7,6 +8,7 @@ from google.genai import types
 from legal_llm import generate_legal_draft, is_model_available
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 SYSTEM_GROUNDING_PROMPT = """
 You are VoxLegal AI, an intelligent, professional legal AI agent and document intelligence advisor.
@@ -134,6 +136,51 @@ def construct_rag_context(retrieved_clauses: List[Dict[str, Any]]) -> str:
     return "\n".join(context_parts)
 
 
+def extract_case_parties(query: str, clauses: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Answer case-party questions directly when the document labels each party."""
+    if not re.search(
+        r"\b(part(?:y|ies)|petitioner|respondent|plaintiff|defendant)\b",
+        query,
+        re.IGNORECASE,
+    ):
+        return None
+
+    for clause in clauses:
+        text = str(clause.get("text", ""))
+        petitioner = re.search(
+            r"PETITIONER\s*:\s*(.*?)\s*(?=\n\s*Vs?\.?\s*(?:\n|$)|\n\s*RESPONDENT\s*:)",
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        respondent = re.search(
+            r"RESPONDENT\s*:\s*(.*?)\s*(?=\n\s*(?:DATE OF JUDGMENT|BENCH|CITATION)\s*:)",
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if petitioner and respondent:
+            petitioner_name = re.sub(r"\s+", " ", petitioner.group(1)).strip(" \n:;.").title()
+            respondent_name = re.sub(r"\s+", " ", respondent.group(1)).strip(" \n:;.").title()
+            if petitioner_name and respondent_name:
+                return {
+                    "query": query,
+                    "answer": (
+                        f"The parties are {petitioner_name} (petitioner) and "
+                        f"{respondent_name} (respondent)."
+                    ),
+                    "is_grounded": True,
+                    "evidence": [{
+                        "clause_id": clause.get("clause_id"),
+                        "page": clause.get("page"),
+                        "clause": clause.get("clause"),
+                        "section": clause.get("section"),
+                        "similarity_score": clause.get("similarity_score", 0.0),
+                    }],
+                    "model_chain": "Document Extraction",
+                    "preliminary_legal_draft": None,
+                }
+    return None
+
+
 def generate_grounded_answer(query: str, retrieved_clauses: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
     Two-Tier RAG Pipeline with Conversational Agent Routing:
@@ -151,6 +198,10 @@ def generate_grounded_answer(query: str, retrieved_clauses: List[Dict[str, Any]]
             "model_chain": "VoxLegal Agent"
         }
 
+    party_answer = extract_case_parties(query, retrieved_clauses)
+    if party_answer:
+        return party_answer
+
     if not retrieved_clauses:
         return {
             "query": query,
@@ -161,9 +212,19 @@ def generate_grounded_answer(query: str, retrieved_clauses: List[Dict[str, Any]]
         }
 
     # Filter out retrieved clauses with very low similarity scores (noise)
-    relevant_clauses = [c for c in retrieved_clauses if c.get("similarity_score", 0.0) >= 0.10]
+    relevant_clauses = [
+        c for c in retrieved_clauses
+        if c.get("relevance_score", c.get("similarity_score", 0.0)) >= 0.10
+    ]
     if not relevant_clauses:
-        relevant_clauses = retrieved_clauses[:2]
+        return {
+            "query": query,
+            "answer": "I couldn't find sufficiently relevant text to answer that question from this document.",
+            "is_grounded": False,
+            "evidence": [],
+            "model_chain": "No Relevant Evidence",
+            "preliminary_legal_draft": None,
+        }
 
     context = construct_rag_context(relevant_clauses)
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GCP_API_KEY")
@@ -179,8 +240,7 @@ def generate_grounded_answer(query: str, retrieved_clauses: List[Dict[str, Any]]
 
     model_chain = "Indian-Legal-LLM -> Gemini" if preliminary_draft else "Gemini (Direct Grounding)"
     answer_text = ""
-    is_grounded = True
-
+    is_grounded = False
     if api_key:
         try:
             client = genai.Client(api_key=api_key)
@@ -202,39 +262,54 @@ def generate_grounded_answer(query: str, retrieved_clauses: List[Dict[str, Any]]
                     temperature=0.2
                 )
             )
-            answer_text = response.text.strip()
+            answer_text = (response.text or "").strip()
+            if not answer_text:
+                raise ValueError("Gemini returned an empty answer")
 
             if "could not find" in answer_text.lower():
                 is_grounded = False
-        except Exception as e:
-            print(f"[RAG Engine] Gemini API call error: {e}")
-            if preliminary_draft:
-                answer_text = f"{preliminary_draft}"
             else:
-                citations = [f"Clause {c.get('clause')} (Page {c.get('page')})" for c in relevant_clauses[:2]]
-                answer_text = f"According to the document, relevant provisions are set out in {', '.join(citations)}."
+                is_grounded = True
+        except Exception as error:
+            logger.exception("Gemini answer generation failed")
+            error_details = str(error).upper()
+            if (
+                getattr(error, "code", None) == 429
+                or "RESOURCE_EXHAUSTED" in error_details
+                or "429" in error_details
+            ):
+                answer_text = (
+                    "I found related passages, but the Gemini API quota or rate limit has been reached. "
+                    "Please retry after it resets or configure a Gemini API project with available quota."
+                )
+                model_chain = "Gemini Quota Exceeded"
+            else:
+                answer_text = (
+                    "I found related passages, but the AI answer service failed to generate a response. "
+                    "Please try again shortly."
+                )
+                model_chain = "Answer Generation Unavailable"
     else:
-        if preliminary_draft:
-            answer_text = f"{preliminary_draft}"
-        else:
-            citations = [f"Clause {c.get('clause')} (Page {c.get('page')})" for c in relevant_clauses[:2]]
-            answer_text = f"According to the document, relevant provisions are set out in {', '.join(citations)}."
+        answer_text = (
+            "I found related passages, but AI answer generation is not configured. "
+            "Set GEMINI_API_KEY on the backend, then try again."
+        )
+        model_chain = "Answer Generation Not Configured"
 
     # Return only clean citations (clause numbers & pages), not dumping whole paragraph proofs
     evidence_list = []
-    if is_grounded and "could not find" not in answer_text.lower():
-        seen_clauses = set()
-        for c in relevant_clauses:
-            clause_num = str(c.get("clause", "")).strip()
-            if clause_num and clause_num not in seen_clauses:
-                seen_clauses.add(clause_num)
-                evidence_list.append({
-                    "clause_id": c.get("clause_id"),
-                    "page": c.get("page"),
-                    "clause": c.get("clause"),
-                    "section": c.get("section"),
-                    "similarity_score": c.get("similarity_score", 0.0)
-                })
+    seen_clauses = set()
+    for c in relevant_clauses:
+        clause_num = str(c.get("clause", "")).strip()
+        if clause_num and clause_num not in seen_clauses:
+            seen_clauses.add(clause_num)
+            evidence_list.append({
+                "clause_id": c.get("clause_id"),
+                "page": c.get("page"),
+                "clause": c.get("clause"),
+                "section": c.get("section"),
+                "similarity_score": c.get("similarity_score", 0.0)
+            })
 
     return {
         "query": query,

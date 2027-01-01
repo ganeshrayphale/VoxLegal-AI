@@ -1,4 +1,3 @@
-import { useState } from "react";
 import {
   MicIcon,
   PlayIcon,
@@ -21,9 +20,9 @@ export default function VoiceMode({
   asking,
   selectedVoice,
   setSelectedVoice,
+  readingSpeed,
+  setReadingSpeed,
 }) {
-  const [readingSpeed, setReadingSpeed] = useState("Normal");
-
   const voiceSuggestions = [
     "What is the notice period?",
     "Summarize the key terms.",
@@ -49,7 +48,7 @@ export default function VoiceMode({
       <div className="voice-mode-header">
         <h1 className="voice-main-title">Voice Mode</h1>
         <p className="voice-subtitle">
-          Speak your question and listen to the answer in natural, evidence-grounded speech.
+          Speak your question to send it automatically. Answers are spoken aloud, and the microphone resumes for follow-up questions.
         </p>
       </div>
 
@@ -67,7 +66,7 @@ export default function VoiceMode({
             <button
               className={`mic-primary-circle-btn ${listening ? "is-listening" : ""} ${speaking ? "is-speaking" : ""}`}
               onClick={onToggleListening}
-              aria-label={listening ? "Stop listening" : "Tap to speak question"}
+              aria-label={listening ? "Stop listening" : speaking ? "Stop voice mode" : "Tap to start voice mode"}
             >
               <MicIcon size={44} />
             </button>

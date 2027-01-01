@@ -31,6 +31,50 @@ function useToast() {
   return { toast, showToast };
 }
 
+function cleanSpeechText(text) {
+  return text
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/\*(.+?)\*/g, "$1")
+    .replace(/^#+\s*/gm, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/^[*-]\s+/gm, "")
+    .replace(/\(Note:.*?\)\.?/gs, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function splitSpeechText(text, maxLength = 220) {
+  const sentences = text.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [text];
+  const chunks = [];
+  let current = "";
+
+  for (const sentence of sentences) {
+    const trimmed = sentence.trim();
+    if (!trimmed) continue;
+
+    if (trimmed.length > maxLength) {
+      if (current) chunks.push(current);
+      let fragment = "";
+      for (const word of trimmed.split(/\s+/)) {
+        if (fragment && fragment.length + word.length + 1 > maxLength) {
+          chunks.push(fragment);
+          fragment = "";
+        }
+        fragment = fragment ? `${fragment} ${word}` : word;
+      }
+      current = fragment;
+    } else if (current && current.length + trimmed.length + 1 > maxLength) {
+      chunks.push(current);
+      current = trimmed;
+    } else {
+      current = current ? `${current} ${trimmed}` : trimmed;
+    }
+  }
+
+  if (current) chunks.push(current);
+  return chunks;
+}
+
 function MainApp() {
   // Navigation views: 'landing' | 'workspace' | 'upload' | 'voice' | 'documents' | 'accessibility'
   const [currentView, setCurrentView] = useState("landing");
@@ -52,18 +96,29 @@ function MainApp() {
   const [speaking, setSpeaking] = useState(false);
   const [autoSpeak] = useState(true);
   const [selectedVoice, setSelectedVoice] = useState("en-IN-NeerjaNeural");
+  const [readingSpeed, setReadingSpeed] = useState("Normal");
 
   const recognitionRef = useRef(null);
   const audioPlayerRef = useRef(null);
+  const audioUrlRef = useRef(null);
+  const transcriptRef = useRef("");
+  const handsFreeRef = useRef(false);
+  const speechGenerationRef = useRef(0);
+  const askQuestionRef = useRef(null);
   const { toast, showToast } = useToast();
   const { voiceAssistance } = useAccessibility();
 
   /* ── Stop Speech Playback ── */
   const stopSpeaking = useCallback(() => {
+    speechGenerationRef.current += 1;
     if (audioPlayerRef.current) {
       audioPlayerRef.current.pause();
       audioPlayerRef.current.currentTime = 0;
       audioPlayerRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
     }
     if (window.speechSynthesis) {
       window.speechSynthesis.cancel();
@@ -71,21 +126,96 @@ function MainApp() {
     setSpeaking(false);
   }, []);
 
-  /* ── Neural Speech Synthesis (Edge TTS with Fallback) ── */
+  const resumeListening = useCallback(() => {
+    if (!handsFreeRef.current || currentView !== "voice") return;
+
+    window.setTimeout(() => {
+      if (!handsFreeRef.current || currentView !== "voice") return;
+      try {
+        recognitionRef.current?.start();
+        setListening(true);
+      } catch (err) {
+        handsFreeRef.current = false;
+        setListening(false);
+        showToast(`Could not restart the microphone: ${err.message}`, "error");
+      }
+    }, 300);
+  }, [currentView, showToast]);
+
+  const finishSpeech = useCallback(
+    (generation) => {
+      if (generation !== speechGenerationRef.current) return;
+      setSpeaking(false);
+      resumeListening();
+    },
+    [resumeListening],
+  );
+
+  /* ── Immediate local speech with neural TTS fallback ── */
   const speakText = useCallback(
     async (text) => {
       if (!text || !voiceAssistance) return;
 
       stopSpeaking();
       setSpeaking(true);
+      const generation = speechGenerationRef.current;
+      const speechRate = {
+        "0.75x": 0.75,
+        Normal: 1,
+        "1.25x": 1.25,
+        "1.5x": 1.5,
+      }[readingSpeed] || 1;
+      const cleanText = cleanSpeechText(text);
 
       try {
+        if (window.speechSynthesis && window.SpeechSynthesisUtterance) {
+          const synth = window.speechSynthesis;
+          const requestedLanguage = selectedVoice.startsWith("en-IN") ? "en-IN" : "en-US";
+          const voices = synth.getVoices();
+          const preferredName = selectedVoice
+            .replace(/^en-(IN|US)-/, "")
+            .replace(/Neural$/, "")
+            .toLowerCase();
+          const voice =
+            voices.find((item) => item.name.toLowerCase().includes(preferredName)) ||
+            voices.find((item) => item.lang.toLowerCase().startsWith(requestedLanguage.toLowerCase())) ||
+            voices.find((item) => item.lang.toLowerCase().startsWith("en"));
+          const chunks = splitSpeechText(cleanText);
+
+          if (!chunks.length) {
+            finishSpeech(generation);
+            return;
+          }
+
+          chunks.forEach((chunk, index) => {
+            const utterance = new SpeechSynthesisUtterance(chunk);
+            utterance.lang = requestedLanguage;
+            utterance.rate = speechRate;
+            if (voice) utterance.voice = voice;
+            utterance.onstart = () => {
+              if (generation === speechGenerationRef.current) setSpeaking(true);
+            };
+            utterance.onend = () => {
+              if (index === chunks.length - 1) finishSpeech(generation);
+            };
+            utterance.onerror = (event) => {
+              if (generation !== speechGenerationRef.current || event.error === "interrupted") return;
+              handsFreeRef.current = false;
+              setSpeaking(false);
+              showToast("Speech playback failed. Please try playing the answer again.", "error");
+            };
+            synth.speak(utterance);
+          });
+          return;
+        }
+
         const res = await fetch(`${API}/speak`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            text: text,
+            text: cleanText,
             voice: selectedVoice,
+            rate: `${Math.round((speechRate - 1) * 100)}%`,
           }),
         });
 
@@ -94,43 +224,41 @@ function MainApp() {
         }
 
         const blob = await res.blob();
+        if (generation !== speechGenerationRef.current) return;
         const audioUrl = URL.createObjectURL(blob);
+        audioUrlRef.current = audioUrl;
         const audio = new Audio(audioUrl);
         audioPlayerRef.current = audio;
 
         audio.onended = () => {
-          setSpeaking(false);
+          audioPlayerRef.current = null;
+          audioUrlRef.current = null;
           URL.revokeObjectURL(audioUrl);
+          finishSpeech(generation);
         };
 
         audio.onerror = () => {
-          setSpeaking(false);
+          audioPlayerRef.current = null;
+          audioUrlRef.current = null;
           URL.revokeObjectURL(audioUrl);
+          if (generation === speechGenerationRef.current) {
+            handsFreeRef.current = false;
+            setSpeaking(false);
+            showToast("Speech playback failed. Please try playing the answer again.", "error");
+          }
         };
 
         await audio.play();
       } catch (err) {
-        console.warn("Backend neural TTS error, falling back to Web Speech synthesis:", err);
-        if (window.speechSynthesis) {
-          const cleanText = text
-            .replace(/\*\*/g, "")
-            .replace(/\*/g, "")
-            .replace(/\(Note:.*?\)\.?/gs, "")
-            .trim();
-
-          const utterance = new SpeechSynthesisUtterance(cleanText);
-          utterance.lang = selectedVoice.startsWith("en-IN") ? "en-IN" : "en-US";
-          utterance.rate = 1.0;
-          utterance.onstart = () => setSpeaking(true);
-          utterance.onend = () => setSpeaking(false);
-          utterance.onerror = () => setSpeaking(false);
-          window.speechSynthesis.speak(utterance);
-        } else {
+        if (generation === speechGenerationRef.current) {
+          console.error("Speech synthesis failed:", err);
+          handsFreeRef.current = false;
           setSpeaking(false);
+          showToast("Could not generate speech for this answer.", "error");
         }
       }
     },
-    [selectedVoice, stopSpeaking, voiceAssistance],
+    [finishSpeech, readingSpeed, selectedVoice, showToast, stopSpeaking, voiceAssistance],
   );
 
   /* ── Speech Recognition (Web Speech API) ── */
@@ -141,26 +269,37 @@ function MainApp() {
     const recog = new SpeechRec();
     recog.continuous = false;
     recog.interimResults = true;
-    recog.lang = "en-US";
+    recog.lang = "en-IN";
 
     recog.onresult = (e) => {
       const transcript = Array.from(e.results)
-        .map((r) => r[0].transcript)
-        .join("");
+        .map((r) => r[0].transcript.trim())
+        .filter(Boolean)
+        .join(" ");
+      transcriptRef.current = transcript;
       setInputQuestion(transcript);
     };
 
     recog.onend = () => {
       setListening(false);
+      const transcript = transcriptRef.current.trim();
+      transcriptRef.current = "";
+      if (transcript) askQuestionRef.current?.(transcript);
     };
 
     recog.onerror = (e) => {
       setListening(false);
-      showToast(`Mic notice: ${e.error}`, "info");
+      handsFreeRef.current = false;
+      if (e.error !== "no-speech") {
+        showToast(`Microphone error: ${e.error}`, "error");
+      }
     };
 
     recognitionRef.current = recog;
-    return () => recog.abort();
+    return () => {
+      handsFreeRef.current = false;
+      recog.abort();
+    };
   }, [showToast]);
 
   const toggleListening = useCallback(() => {
@@ -168,20 +307,37 @@ function MainApp() {
       showToast("Speech recognition is not supported in this browser. Please use Chrome or Edge.", "error");
       return;
     }
+    if (asking) {
+      handsFreeRef.current = false;
+      showToast("Follow-up listening paused. The current answer will finish.", "info");
+      return;
+    }
     if (listening) {
+      handsFreeRef.current = false;
       recognitionRef.current.stop();
+    } else if (speaking) {
+      handsFreeRef.current = false;
+      stopSpeaking();
     } else {
+      if (!docInfo) {
+        showToast("Load a document before asking a voice question.", "error");
+        setCurrentView("upload");
+        return;
+      }
       stopSpeaking();
       setInputQuestion("");
+      transcriptRef.current = "";
+      handsFreeRef.current = currentView === "voice";
       try {
         recognitionRef.current.start();
         setListening(true);
-        showToast("Listening... Speak your legal question now.", "info");
-      } catch {
+      } catch (err) {
+        handsFreeRef.current = false;
         setListening(false);
+        showToast(`Could not start the microphone: ${err.message}`, "error");
       }
     }
-  }, [listening, stopSpeaking, showToast]);
+  }, [asking, currentView, docInfo, listening, setCurrentView, speaking, stopSpeaking, showToast]);
 
   /* ── Global Accessibility Keyboard Shortcuts ── */
   useEffect(() => {
@@ -332,10 +488,12 @@ function MainApp() {
           evidence: [],
         },
       ]);
+      resumeListening();
     } finally {
       setAsking(false);
     }
   };
+  askQuestionRef.current = askQuestion;
 
   const handleNewChat = () => {
     setChatHistory([]);
@@ -440,6 +598,8 @@ function MainApp() {
               asking={asking}
               selectedVoice={selectedVoice}
               setSelectedVoice={setSelectedVoice}
+              readingSpeed={readingSpeed}
+              setReadingSpeed={setReadingSpeed}
             />
           )}
 

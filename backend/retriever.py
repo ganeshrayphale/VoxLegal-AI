@@ -1,4 +1,5 @@
 import os
+import re
 import faiss
 import numpy as np
 from typing import List, Dict, Any
@@ -9,6 +10,13 @@ from sentence_transformers import SentenceTransformer
 EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
 embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
 VECTOR_DIMENSION = 384
+TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
+STOP_WORDS = {
+    "a", "about", "an", "and", "are", "as", "at", "be", "by", "can", "do",
+    "for", "from", "give", "i", "in", "involved", "is", "it", "me", "of",
+    "on", "please", "tell", "that", "the", "this", "to", "what", "who",
+    "with", "you",
+}
 
 class LegalVectorStore:
     def __init__(self):
@@ -46,26 +54,75 @@ class LegalVectorStore:
 
     def search_similar_clauses(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
         """
-        Converts query to vector and retrieves top-k relevant legal clauses with scores.
+        Combines semantic similarity with lexical relevance to retain exact names,
+        headings, and legal terms that dense embeddings may rank poorly.
         """
         if self.index.ntotal == 0:
             return []
 
-        # Encode query
+        query_terms = {
+            token for token in TOKEN_PATTERN.findall(query.lower())
+            if token not in STOP_WORDS
+        }
+        lowered_query = query.lower()
+        if re.search(r"\b(part(?:y|ies)|petitioner|respondent|plaintiff|defendant)\b", lowered_query):
+            query_terms.update({"petitioner", "respondent", "plaintiff", "defendant"})
+        if re.search(r"\b(what is|what's|tell me about|summari[sz])\b", lowered_query) and re.search(
+            r"\b(case|judgment|decision)\b", lowered_query
+        ):
+            query_terms.update({"headnote", "facts", "issue", "held", "judgment"})
+
+        document_tokens = [
+            TOKEN_PATTERN.findall(str(clause.get("text", "")).lower())
+            for clause in self.clauses_metadata
+        ]
+        document_frequency: Dict[str, int] = {}
+        for tokens in document_tokens:
+            for term in set(tokens):
+                document_frequency[term] = document_frequency.get(term, 0) + 1
+
+        lexical_scores = []
+        document_count = len(document_tokens)
+        for tokens in document_tokens:
+            frequencies: Dict[str, int] = {}
+            for term in tokens:
+                frequencies[term] = frequencies.get(term, 0) + 1
+
+            score = 0.0
+            for term in query_terms:
+                frequency = frequencies.get(term, 0)
+                if frequency:
+                    doc_frequency = document_frequency.get(term, 0)
+                    inverse_frequency = np.log(
+                        1 + (document_count - doc_frequency + 0.5) / (doc_frequency + 0.5)
+                    )
+                    score += inverse_frequency * (frequency * 2.2) / (frequency + 1.2)
+            lexical_scores.append(float(score))
+
+        max_lexical_score = max(lexical_scores, default=0.0)
+
         query_embedding = embedding_model.encode([query], convert_to_numpy=True)
         normalized_query = self._normalize_vectors(query_embedding.astype("float32"))
 
-        # Perform FAISS search
-        scores, indices = self.index.search(normalized_query, k=min(top_k, self.index.ntotal))
+        scores, indices = self.index.search(normalized_query, k=self.index.ntotal)
 
         results = []
         for score, idx in zip(scores[0], indices[0]):
             if idx >= 0 and idx < len(self.clauses_metadata):
                 clause_data = dict(self.clauses_metadata[idx])
                 clause_data["similarity_score"] = float(score)
+                lexical_score = lexical_scores[idx]
+                clause_data["lexical_score"] = (
+                    lexical_score / max_lexical_score if max_lexical_score else 0.0
+                )
+                clause_data["relevance_score"] = (
+                    max(0.0, float(score)) * 0.7
+                    + clause_data["lexical_score"] * 0.3
+                )
                 results.append(clause_data)
 
-        return results
+        results.sort(key=lambda clause: clause["relevance_score"], reverse=True)
+        return results[: min(top_k, len(results))]
 
 # Global Vector Store Instance for backend session
 vector_store = LegalVectorStore()
